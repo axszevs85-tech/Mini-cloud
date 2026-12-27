@@ -1,16 +1,21 @@
-import asyncio, json, os, subprocess, tempfile
+import asyncio, json, os, shutil, subprocess, tempfile, textwrap, uuid
 from pathlib import Path
 
 import edge_tts
 import requests
 from anthropic import Anthropic
-from telegram import Update
-from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,
+                          ContextTypes, MessageHandler, filters)
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 PIXABAY_KEY = os.environ["PIXABAY_API_KEY"]
 OWNER_ID = int(os.environ["OWNER_ID"])
-VOICE = "uz-UZ-SardorNeural"  # ayol ovozi: uz-UZ-MadinaNeural
+VOICES = {"erkak": "uz-UZ-SardorNeural", "ayol": "uz-UZ-MadinaNeural"}
+MUSIC = Path("music.audio")
+SAVED = Path(tempfile.gettempdir()) / "shorts"
+SAVED.mkdir(exist_ok=True)
+pending = {}  # YouTube'ga yuklanishi mumkin bo'lgan videolar
 claude = Anthropic()  # ANTHROPIC_API_KEY
 lock = asyncio.Lock()
 
@@ -63,17 +68,37 @@ def ffmpeg(*args):
     subprocess.run(["ffmpeg", "-y", "-loglevel", "error", *map(str, args)], check=True)
 
 
-def make_video(topic, folder):
+def stamp(t):
+    ms = int(t * 1000)
+    return f"{ms // 3600000:02}:{ms // 60000 % 60:02}:{ms // 1000 % 60:02},{ms % 1000:03}"
+
+
+def write_subs(text, seconds, path):
+    chunks = textwrap.wrap(text, 28) or [" "]
+    total = sum(len(c) for c in chunks)
+    t, blocks = 0.0, []
+    for n, c in enumerate(chunks, 1):
+        end = t + seconds * len(c) / total
+        blocks.append(f"{n}\n{stamp(t)} --> {stamp(end)}\n{c}\n")
+        t = end
+    path.write_text("\n".join(blocks), encoding="utf-8")
+
+
+def make_video(topic, folder, voice):
     script = write_script(topic)
     parts = []
     for i, scene in enumerate(script["scenes"]):
         audio, clip, part = folder / f"{i}.mp3", folder / f"{i}_src.mp4", folder / f"{i}.mp4"
-        edge_tts.Communicate(scene["text"], VOICE).save_sync(str(audio))
+        edge_tts.Communicate(scene["text"], voice).save_sync(str(audio))
         find_clip(scene["query"], clip)
+        seconds, subs = duration(audio), folder / f"{i}.srt"
+        write_subs(scene["text"], seconds, subs)
+        style = "FontName=DejaVu Sans,FontSize=14,Bold=1,Outline=2,Alignment=2,MarginV=70"
         ffmpeg("-stream_loop", "-1", "-i", clip, "-i", audio,
-               "-t", duration(audio),
+               "-t", seconds,
                "-map", "0:v", "-map", "1:a",
-               "-vf", "scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280,fps=30",
+               "-vf", "scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280,fps=30,"
+                      f"subtitles={subs}:force_style='{style}'",
                "-c:v", "libx264", "-preset", "veryfast", "-crf", "27", "-pix_fmt", "yuv420p",
                "-c:a", "aac", "-ar", "44100", "-ac", "2", part)
         parts.append(part)
@@ -81,12 +106,98 @@ def make_video(topic, folder):
     listing.write_text("".join(f"file '{p}'\n" for p in parts))
     result = folder / "short.mp4"
     ffmpeg("-f", "concat", "-safe", "0", "-i", listing, "-c", "copy", result)
+    if MUSIC.exists():
+        mixed = folder / "mixed.mp4"
+        ffmpeg("-i", result, "-stream_loop", "-1", "-i", MUSIC,
+               "-filter_complex",
+               "[1:a]volume=0.12[m];[0:a][m]amix=inputs=2:duration=first:normalize=0[a]",
+               "-map", "0:v", "-map", "[a]", "-c:v", "copy", "-c:a", "aac", "-shortest", mixed)
+        result = mixed
     return result, script
+
+
+def upload_youtube(path, script):
+    r = requests.post("https://oauth2.googleapis.com/token", timeout=30, data={
+        "client_id": os.environ["YT_CLIENT_ID"],
+        "client_secret": os.environ["YT_CLIENT_SECRET"],
+        "refresh_token": os.environ["YT_REFRESH_TOKEN"],
+        "grant_type": "refresh_token",
+    })
+    r.raise_for_status()
+    body = {
+        "snippet": {"title": script["title"][:100],
+                    "description": script["description"] + "\n\n#shorts\nVideo: Pixabay"},
+        "status": {"privacyStatus": "private", "selfDeclaredMadeForKids": False,
+                   "containsSyntheticMedia": True},
+    }
+    r2 = requests.post(
+        "https://www.googleapis.com/upload/youtube/v3/videos",
+        params={"uploadType": "resumable", "part": "snippet,status"},
+        headers={"Authorization": f"Bearer {r.json()['access_token']}",
+                 "X-Upload-Content-Type": "video/mp4"},
+        json=body, timeout=30)
+    r2.raise_for_status()
+    with open(path, "rb") as f:
+        r3 = requests.put(r2.headers["Location"], data=f,
+                          headers={"Content-Type": "video/mp4"}, timeout=600)
+    r3.raise_for_status()
+    return r3.json()["id"]
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
-    await update.message.reply_text(f"Mavzu yozing, Shorts yasab beraman.\nSizning ID: {uid}")
+    await update.message.reply_text(f"Mavzu yozing, Shorts yasab beraman.\n/ovoz - ovoz tanlash\n"
+        f"Musiqa: MP3 yuboring (/musiqasiz - o'chirish)\nSizning ID: {uid}")
+
+
+async def choose_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != OWNER_ID:
+        return
+    keys = [[InlineKeyboardButton("👨 Erkak", callback_data="v:erkak"),
+             InlineKeyboardButton("👩 Ayol", callback_data="v:ayol")]]
+    await update.message.reply_text("Ovozni tanlang:", reply_markup=InlineKeyboardMarkup(keys))
+
+
+async def set_music(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != OWNER_ID:
+        return
+    file = await (update.message.audio or update.message.voice).get_file()
+    await file.download_to_drive(MUSIC)
+    await update.message.reply_text("🎵 Fon musiqasi saqlandi.")
+
+
+async def no_music(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != OWNER_ID:
+        return
+    MUSIC.unlink(missing_ok=True)
+    await update.message.reply_text("Musiqa o'chirildi.")
+
+
+async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if q.from_user.id != OWNER_ID:
+        return
+    await q.answer()
+    kind, value = q.data.split(":", 1)
+    if kind == "v":
+        context.user_data["voice"] = VOICES[value]
+        await q.edit_message_text(f"✅ Ovoz: {value}")
+        return
+    item = pending.pop(value, None)
+    if not item:
+        await q.message.reply_text("Bu video yuklangan yoki server qayta ishga tushgan.")
+        return
+    await q.message.reply_text("⏫ YouTube'ga yuklanyapti...")
+    try:
+        vid = await asyncio.to_thread(upload_youtube, *item)
+        await q.message.reply_text(f"✅ Yuklandi (private): https://youtu.be/{vid}")
+    except KeyError as e:
+        pending[value] = item
+        await q.message.reply_text(f"Railway Variables'da {e} yo'q.")
+    except Exception as e:
+        pending[value] = item
+        print(repr(e))
+        await q.message.reply_text("❌ YouTube'ga yuklanmadi. Loglarni ko'ring.")
 
 
 async def topic(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -99,10 +210,18 @@ async def topic(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("⏳ Video tayyorlanyapti (1-3 daqiqa)...")
         try:
             with tempfile.TemporaryDirectory() as tmp:
-                video, script = await asyncio.to_thread(make_video, update.message.text, Path(tmp))
+                voice = context.user_data.get("voice", VOICES["erkak"])
+                video, script = await asyncio.to_thread(make_video, update.message.text, Path(tmp), voice)
+                key = uuid.uuid4().hex[:12]
+                saved = SAVED / f"{key}.mp4"
+                shutil.copy(video, saved)
+                pending[key] = (saved, script)
+                keys = InlineKeyboardMarkup(
+                    [[InlineKeyboardButton("📤 YouTube'ga yuklash", callback_data=f"y:{key}")]])
                 caption = f"{script['title']}\n\n{script['description']}\n\nVideo: Pixabay"
                 with video.open("rb") as f:
-                    await update.message.reply_video(f, caption=caption[:1024], write_timeout=300)
+                    await update.message.reply_video(f, caption=caption[:1024], reply_markup=keys,
+                                                     write_timeout=300)
         except Exception as e:
             print(repr(e))
             await update.message.reply_text(f"❌ Xato: {type(e).__name__}. Railway loglarini ko'ring.")
@@ -111,6 +230,10 @@ async def topic(update: Update, context: ContextTypes.DEFAULT_TYPE):
 def main():
     app = Application.builder().token(BOT_TOKEN).concurrent_updates(True).build()
     app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("ovoz", choose_voice))
+    app.add_handler(CommandHandler("musiqasiz", no_music))
+    app.add_handler(CallbackQueryHandler(button))
+    app.add_handler(MessageHandler(filters.AUDIO | filters.VOICE, set_music))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, topic))
     app.run_polling()
 
