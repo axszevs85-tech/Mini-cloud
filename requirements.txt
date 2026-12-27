@@ -1,0 +1,4 @@
+python-telegram-bot>=21
+anthropic
+edge-tts>=7
+requests
