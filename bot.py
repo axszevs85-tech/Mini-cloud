@@ -8,7 +8,7 @@ from telegram import Update
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
-PEXELS_KEY = os.environ["PEXELS_API_KEY"]
+PIXABAY_KEY = os.environ["PIXABAY_API_KEY"]
 OWNER_ID = int(os.environ["OWNER_ID"])
 VOICE = "uz-UZ-SardorNeural"  # ayol ovozi: uz-UZ-MadinaNeural
 claude = Anthropic()  # ANTHROPIC_API_KEY
@@ -34,21 +34,21 @@ def write_script(topic):
 def find_clip(query, path):
     for q in (query, "nature"):
         r = requests.get(
-            "https://api.pexels.com/videos/search",
-            headers={"Authorization": PEXELS_KEY},
-            params={"query": q, "orientation": "portrait", "per_page": 3},
+            "https://pixabay.com/api/videos/",
+            params={"key": PIXABAY_KEY, "q": q[:100], "per_page": 3, "safesearch": "true"},
             timeout=30,
         )
-        r.raise_for_status()
-        videos = r.json()["videos"]
-        if videos:
-            files = [f for f in videos[0]["video_files"] if f.get("width")]
-            best = min(files, key=lambda f: abs(f["width"] - 1080))
-            data = requests.get(best["link"], timeout=120)
+        if not r.ok:  # URL ichida kalit bor, shuning uchun logga chiqarmaymiz
+            raise RuntimeError(f"Pixabay xatosi: {r.status_code}")
+        hits = r.json()["hits"]
+        if hits:
+            sizes = hits[0]["videos"]
+            best = sizes["medium"] if sizes["medium"]["url"] else sizes["small"]
+            data = requests.get(best["url"], timeout=120)
             data.raise_for_status()
             path.write_bytes(data.content)
             return
-    raise RuntimeError("Pexels'dan video topilmadi")
+    raise RuntimeError("Pixabay'dan video topilmadi")
 
 
 def duration(path):
@@ -100,7 +100,7 @@ async def topic(update: Update, context: ContextTypes.DEFAULT_TYPE):
         try:
             with tempfile.TemporaryDirectory() as tmp:
                 video, script = await asyncio.to_thread(make_video, update.message.text, Path(tmp))
-                caption = f"{script['title']}\n\n{script['description']}\n\nVideo: Pexels"
+                caption = f"{script['title']}\n\n{script['description']}\n\nVideo: Pixabay"
                 with video.open("rb") as f:
                     await update.message.reply_video(f, caption=caption[:1024], write_timeout=300)
         except Exception as e:
