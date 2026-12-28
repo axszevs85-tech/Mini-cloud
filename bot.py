@@ -116,17 +116,36 @@ def make_video(topic, folder, voice):
     return result, script
 
 
+def check(r, step):
+    if r.ok:
+        return
+    try:
+        err = r.json()["error"]
+        if isinstance(err, str):  # token xatosi
+            reason = f"{err}: {r.json().get('error_description', '')}"
+        else:
+            reason = f"{(err.get('errors') or [{}])[0].get('reason', '')}: {err.get('message', '')}"
+    except (ValueError, KeyError):
+        reason = r.text[:200]
+    raise RuntimeError(f"{step} xatosi {r.status_code}. {reason}"[:500])
+
+
+def clean(text, limit):
+    # YouTube sarlavha va tavsifda < > belgilarini qabul qilmaydi
+    return text.replace("<", "").replace(">", "")[:limit]
+
+
 def upload_youtube(path, script):
     r = requests.post("https://oauth2.googleapis.com/token", timeout=30, data={
-        "client_id": os.environ["YT_CLIENT_ID"],
-        "client_secret": os.environ["YT_CLIENT_SECRET"],
-        "refresh_token": os.environ["YT_REFRESH_TOKEN"],
+        "client_id": os.environ["YT_CLIENT_ID"].strip(),
+        "client_secret": os.environ["YT_CLIENT_SECRET"].strip(),
+        "refresh_token": os.environ["YT_REFRESH_TOKEN"].strip(),
         "grant_type": "refresh_token",
     })
-    r.raise_for_status()
+    check(r, "Token")
     body = {
-        "snippet": {"title": script["title"][:100],
-                    "description": script["description"] + "\n\n#shorts\nVideo: Pixabay"},
+        "snippet": {"title": clean(script["title"], 100),
+                    "description": clean(script["description"], 4000) + "\n\n#shorts\nVideo: Pixabay"},
         "status": {"privacyStatus": "private", "selfDeclaredMadeForKids": False,
                    "containsSyntheticMedia": True},
     }
@@ -136,11 +155,11 @@ def upload_youtube(path, script):
         headers={"Authorization": f"Bearer {r.json()['access_token']}",
                  "X-Upload-Content-Type": "video/mp4"},
         json=body, timeout=30)
-    r2.raise_for_status()
+    check(r2, "Yuklashni boshlash")
     with open(path, "rb") as f:
         r3 = requests.put(r2.headers["Location"], data=f,
                           headers={"Content-Type": "video/mp4"}, timeout=600)
-    r3.raise_for_status()
+    check(r3, "Video yuborish")
     return r3.json()["id"]
 
 
@@ -197,7 +216,7 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception as e:
         pending[value] = item
         print(repr(e))
-        await q.message.reply_text("❌ YouTube'ga yuklanmadi. Loglarni ko'ring.")
+        await q.message.reply_text(f"❌ YouTube'ga yuklanmadi.\n{e if isinstance(e, RuntimeError) else type(e).__name__}")
 
 
 async def topic(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -240,4 +259,6 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+    
     
